@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 🎨 **`multi_app_appearance` over ADB.** The multi-app home screen appearance (`@kiosk_multi_app_appearance`: `backgroundColor`, `title`, `logoUri`, `showTitle`, `showLogo`) can now be configured via `--es multi_app_appearance '{...}'`, inside `--es config` (as a nested JSON object or JSON string), and in provisioning QR codes. Values are validated and normalized with the same rules as Settings (`#RRGGBB` hex colors, `file://` logo URIs, 100-char title limit, boolean visibility flags), with invalid JSON rejected cleanly.
 
+### Fixed
+
+- 🔁 **External apps are no longer kicked back or relaunched in a loop on OEM ROMs such as Lenovo ZUI (`com.zui.engine`).** `KioskWatchdogService`, `OverlayService`, and `AppLauncherModule` now share a `UsageEvents`-based foreground Activity tracker (`ForegroundAppTracker`) that tracks `ACTIVITY_RESUMED` / `ACTIVITY_PAUSED` transitions instead of `UsageStatsManager.queryUsageStats(...).maxByOrNull { it.lastTimeUsed }`, preventing background system engines from masking the active app. `OverlayService` also disarms its previous `lockedPackage` monitor when returning to the Multi-App home grid, delays its first foreground check until after launch, and no longer treats Android 5+/8+'s own-UID-only `runningAppProcesses` list as proof that the external app crashed.
+
 ***
 
 ## [2.2.1-beta.2] - 2026-12-22

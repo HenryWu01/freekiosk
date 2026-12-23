@@ -1,6 +1,5 @@
 package com.freekiosk
 
-import android.app.usage.UsageStatsManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import com.facebook.react.bridge.ReactApplicationContext
@@ -15,6 +14,7 @@ import java.util.concurrent.Executors
 class AppLauncherModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
     private val executor = Executors.newSingleThreadExecutor()
+    private val foregroundTracker = ForegroundAppTracker()
 
     override fun getName(): String {
         return "AppLauncherModule"
@@ -286,25 +286,9 @@ class AppLauncherModule(reactContext: ReactApplicationContext) : ReactContextBas
         
         fun checkAndBroadcast() {
             try {
-                // Get foreground app using UsageStatsManager (requires PACKAGE_USAGE_STATS permission)
-                val topPackage = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP_MR1) {
-                    val usageStatsManager = reactApplicationContext.getSystemService(android.content.Context.USAGE_STATS_SERVICE) as? android.app.usage.UsageStatsManager
-                    if (usageStatsManager != null) {
-                        val currentTime = System.currentTimeMillis()
-                        val stats = usageStatsManager.queryUsageStats(
-                            android.app.usage.UsageStatsManager.INTERVAL_BEST,
-                            currentTime - 5000,
-                            currentTime
-                        )
-                        stats?.maxByOrNull { it.lastTimeUsed }?.packageName
-                    } else null
-                } else {
-                    // Fallback for older Android
-                    @Suppress("DEPRECATION")
-                    val am = reactApplicationContext.getSystemService(android.content.Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
-                    @Suppress("DEPRECATION")
-                    am?.getRunningTasks(1)?.firstOrNull()?.topActivity?.packageName
-                }
+                // Track actual resumed Activity transitions via UsageEvents so background
+                // system services (e.g. Lenovo ZUI's com.zui.engine) cannot mask the launch.
+                val topPackage = foregroundTracker.getForegroundPackage(reactApplicationContext)
                 
                 if (topPackage == packageName) {
                     // App is in foreground, broadcast success

@@ -5,8 +5,6 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
-import android.app.usage.UsageStats
-import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -128,6 +126,24 @@ class OverlayService : Service() {
             Handler(Looper.getMainLooper()).post { service.removeDimOverlay() }
         }
 
+        /**
+         * Called by MainActivity.onResume() when returning to the Multi-App home grid.
+         * Clears the previously locked package and stops foreground monitoring so the
+         * overlay does not keep relaunching the last opened app while the grid is shown.
+         * Ignores transient resumes immediately after launch (cold-boot race, #106).
+         */
+        fun onReturnedToMultiAppGrid() {
+            val service = instance ?: return
+            val elapsedMs = android.os.SystemClock.elapsedRealtime() - service.lockedPackageSetAtMs
+            if (!OverlayMonitorPolicy.shouldClearLockOnMainActivityResume(service.lockedPackage, elapsedMs)) {
+                DebugLog.d("OverlayService", "Ignoring transient MainActivity resume in multi-app mode (${elapsedMs}ms since launch)")
+                return
+            }
+            Handler(Looper.getMainLooper()).post {
+                service.clearLockedPackageMonitoring("Returned to Multi-App grid")
+            }
+        }
+
     }
 
     private var windowManager: WindowManager? = null
@@ -183,8 +199,11 @@ class OverlayService : Service() {
 
     // Auto-relaunch monitoring
     private var lockedPackage: String? = null // Package name of the locked app to monitor
+    @Volatile
+    private var lockedPackageSetAtMs: Long = 0L
     private var autoRelaunchEnabled = false // Whether auto-relaunch is enabled
     private var nfcEnabled = false // Whether NFC is enabled (to filter NFC system package from monitoring)
+    private val foregroundTracker = ForegroundAppTracker()
     private val foregroundMonitorHandler = Handler(Looper.getMainLooper())
     private val FOREGROUND_CHECK_INTERVAL = 5000L // Check every 5 seconds (was 2s, reduced for low-end device performance)
     // Periodic re-pin: removes and re-adds the overlay so it lands at the top of the
@@ -416,6 +435,7 @@ class OverlayService : Service() {
         // Get locked package and auto-relaunch settings for monitoring
         intent.getStringExtra("LOCKED_PACKAGE")?.let { pkg ->
             lockedPackage = pkg
+            lockedPackageSetAtMs = android.os.SystemClock.elapsedRealtime()
             DebugLog.d("OverlayService", "Locked package set to: $lockedPackage")
         }
         
@@ -1320,7 +1340,9 @@ class OverlayService : Service() {
     }
 
     /**
-     * Start monitoring the foreground app to detect when the locked app exits
+     * Start monitoring the foreground app to detect when the locked app exits.
+     * Uses an initial delay of [FOREGROUND_CHECK_INTERVAL] so the monitor never fires
+     * before the newly launched app has had a chance to reach the foreground.
      */
     private fun startForegroundMonitoring() {
         stopForegroundMonitoring() // Clear any existing monitoring
@@ -1328,14 +1350,16 @@ class OverlayService : Service() {
         
         android.util.Log.i("OverlayService", "Starting foreground monitoring for package: $lockedPackage (interval=${FOREGROUND_CHECK_INTERVAL}ms)")
         
-        foregroundMonitorHandler.post(object : Runnable {
+        foregroundMonitorHandler.postDelayed(object : Runnable {
             override fun run() {
                 if (autoRelaunchEnabled && lockedPackage != null) {
                     checkForegroundApp()
-                    foregroundMonitorHandler.postDelayed(this, FOREGROUND_CHECK_INTERVAL)
+                    if (autoRelaunchEnabled && lockedPackage != null) {
+                        foregroundMonitorHandler.postDelayed(this, FOREGROUND_CHECK_INTERVAL)
+                    }
                 }
             }
-        })
+        }, FOREGROUND_CHECK_INTERVAL)
     }
 
     /**
@@ -1346,6 +1370,14 @@ class OverlayService : Service() {
         DebugLog.d("OverlayService", "Foreground monitoring stopped")
     }
 
+    private fun clearLockedPackageMonitoring(reason: String) {
+        val prev = lockedPackage ?: return
+        android.util.Log.i("OverlayService", "Clearing locked package ($prev): $reason")
+        lockedPackage = null
+        stopForegroundMonitoring()
+        stopOverlayRepinLoop()
+    }
+
     /**
      * Check if the locked app is still in foreground, bring FreeKiosk back if not
      */
@@ -1353,7 +1385,32 @@ class OverlayService : Service() {
     
     private fun checkForegroundApp() {
         try {
-            val topPackage = getForegroundPackage()
+            val currentLocked = lockedPackage ?: return
+            val mainInForeground = isMainActivityInForeground()
+            val multiAppMode = isMultiAppMode()
+
+            // Short-circuit when FreeKiosk itself is visibly in front: avoids unnecessary
+            // UsageEvents/process checks and clears stale locks on the Multi-App home grid.
+            if (mainInForeground) {
+                val action = OverlayMonitorPolicy.decideAction(
+                    lockedPackage = currentLocked,
+                    ownPackage = packageName,
+                    isMainActivityInForeground = true,
+                    isMultiAppMode = multiAppMode,
+                    foregroundPackage = null,
+                    isManagedApp = false,
+                    isNfcIgnored = false,
+                    isLauncher = false,
+                    isLockTaskActive = false,
+                    lockedAppProcessState = OverlayMonitorPolicy.ProcessState.UNKNOWN,
+                )
+                if (action == OverlayMonitorPolicy.Action.CLEAR_LOCK_AND_STOP_MONITORING) {
+                    clearLockedPackageMonitoring("MainActivity in foreground (multi-app mode)")
+                }
+                return
+            }
+
+            val topPackage = foregroundTracker.getForegroundPackage(this)
             
             if (topPackage == null) {
                 foregroundNullCount++
@@ -1364,76 +1421,130 @@ class OverlayService : Service() {
                 return
             }
             foregroundNullCount = 0
-            
-            // Correct app in foreground - nothing to do
-            if (topPackage == lockedPackage || topPackage == packageName) {
-                return
+
+            val isManaged = isManagedAppPackage(topPackage)
+            val isNfc = nfcEnabled && topPackage.contains(".nfc")
+            val isLauncher = isLauncherPackage(topPackage)
+            val needsProcessCheck = topPackage != currentLocked &&
+                topPackage != packageName &&
+                !isManaged &&
+                !isNfc &&
+                !isLauncher
+            val processState = if (needsProcessCheck) {
+                resolveLockedAppProcessState(currentLocked)
+            } else {
+                OverlayMonitorPolicy.ProcessState.UNKNOWN
             }
-            
-            // Ignore managed background apps (keep-alive, launchOnBoot, etc.)
-            // These apps may appear as "top" in UsageStats even though they run in background
-            if (isManagedAppPackage(topPackage)) {
-                return
+            val lockTaskActive = if (needsProcessCheck) isLockTaskActive() else false
+
+            val action = OverlayMonitorPolicy.decideAction(
+                lockedPackage = currentLocked,
+                ownPackage = packageName,
+                isMainActivityInForeground = false,
+                isMultiAppMode = multiAppMode,
+                foregroundPackage = topPackage,
+                isManagedApp = isManaged,
+                isNfcIgnored = isNfc,
+                isLauncher = isLauncher,
+                isLockTaskActive = lockTaskActive,
+                lockedAppProcessState = processState,
+            )
+
+            when (action) {
+                OverlayMonitorPolicy.Action.CLEAR_LOCK_AND_STOP_MONITORING -> {
+                    clearLockedPackageMonitoring("MainActivity in foreground (multi-app mode)")
+                }
+                OverlayMonitorPolicy.Action.RELAUNCH -> {
+                    if (isLauncher) {
+                        android.util.Log.i("OverlayService", "Launcher detected ($topPackage) - user pressed Home, bringing FreeKiosk back")
+                    } else {
+                        android.util.Log.i("OverlayService", "Locked app ($currentLocked) no longer active (current: $topPackage, state=$processState, lockTask=$lockTaskActive) - bringing FreeKiosk back")
+                    }
+                    bringFreeKioskToFront()
+                }
+                OverlayMonitorPolicy.Action.NO_OP -> {
+                    if (needsProcessCheck) {
+                        android.util.Log.d("OverlayService", "Child activity detected ($topPackage) - locked app ($currentLocked) state=$processState, lockTask=$lockTaskActive, allowing")
+                    }
+                }
             }
-            
-            // When NFC is enabled, ignore transient NFC system package to prevent false relaunch
-            if (nfcEnabled && topPackage.contains(".nfc")) {
-                android.util.Log.d("OverlayService", "NFC package detected ($topPackage) - ignoring (NFC mode active)")
-                return
-            }
-            
-            // Check if it's a launcher (user pressed Home button) - always relaunch
-            if (isLauncherPackage(topPackage)) {
-                android.util.Log.i("OverlayService", "Launcher detected ($topPackage) - user pressed Home, bringing FreeKiosk back")
-                bringFreeKioskToFront()
-                return
-            }
-            
-            // Check if the locked app still has a visible/foreground process
-            // This indicates a child activity (barcode scanner, file picker, camera, etc.)
-            // was launched BY the locked app itself - allow it
-            // Safe in Lock Task mode: user can't open other apps, only the locked app can launch activities
-            if (isLockedAppProcessAlive()) {
-                android.util.Log.d("OverlayService", "Child activity detected ($topPackage) - locked app ($lockedPackage) process still alive, allowing")
-                return
-            }
-            
-            // Locked app process is dead (crashed/killed) and foreground is not a child activity
-            android.util.Log.i("OverlayService", "Locked app ($lockedPackage) process dead (current: $topPackage) - bringing FreeKiosk back")
-            bringFreeKioskToFront()
         } catch (e: Exception) {
             android.util.Log.e("OverlayService", "Error checking foreground app: ${e.message}")
         }
     }
-    
-    /**
-     * Check if the locked app's process is still alive (not crashed).
-     * 
-     * In Lock Task mode, the user cannot open other apps — only the locked app itself
-     * can launch child activities (barcode scanner, file picker, camera intent, etc.).
-     * So if the locked app's process is still alive AND the foreground is not a launcher,
-     * it must be a child activity launched by the locked app.
-     * 
-     * When the app crashes, its process is killed and disappears from runningAppProcesses.
-     * When the user presses Home, the launcher is detected first (isLauncherPackage check).
-     * 
-     * Note: We check for process existence, not IMPORTANCE_VISIBLE, because full-screen
-     * child activities (like MLKit barcode scanner) cause the parent to receive onStop(),
-     * dropping its importance to CACHED — but the process is still alive.
-     */
-    private fun isLockedAppProcessAlive(): Boolean {
-        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
-        val processes = am.runningAppProcesses ?: return false
-        
-        for (proc in processes) {
-            if (proc.processName == lockedPackage || proc.processName?.startsWith("$lockedPackage:") == true) {
-                android.util.Log.d("OverlayService", "Locked app process ($lockedPackage) alive - importance=${proc.importance}")
-                return true
-            }
+
+    private fun isMainActivityInForeground(): Boolean {
+        return try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+            val processes = am.runningAppProcesses ?: return false
+            val self = processes.find { it.pid == android.os.Process.myPid() } ?: return false
+            self.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+        } catch (e: Exception) {
+            DebugLog.d("OverlayService", "Error checking MainActivity foreground state: ${e.message}")
+            false
         }
-        // Process not found = app crashed/killed
-        android.util.Log.d("OverlayService", "Locked app process ($lockedPackage) NOT found in running processes")
-        return false
+    }
+
+    private fun isMultiAppMode(): Boolean {
+        return VolumePolicy.readAsyncStorageValue(
+            this,
+            "@kiosk_external_app_mode",
+            "single"
+        ) == "multi"
+    }
+
+    private fun isLockTaskActive(): Boolean {
+        return try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+            am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Resolves the liveness state of [targetPackage] without assuming that an absent entry
+     * in Android 5+/8+ `runningAppProcesses` means the app crashed.
+     */
+    private fun resolveLockedAppProcessState(targetPackage: String): OverlayMonitorPolicy.ProcessState {
+        val pidofOut = runPidof(targetPackage)
+        val runningEntries = try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            am?.runningAppProcesses?.map {
+                OverlayMonitorPolicy.ProcessEntry(it.processName, it.uid)
+            }
+        } catch (e: Exception) {
+            DebugLog.d("OverlayService", "Could not read runningAppProcesses: ${e.message}")
+            null
+        }
+        val destroyedInEvents = foregroundTracker.isPackageDestroyed(targetPackage)
+        return OverlayMonitorPolicy.evaluateProcessState(
+            lockedPackage = targetPackage,
+            pidofOutput = pidofOut,
+            runningProcesses = runningEntries,
+            ownUid = android.os.Process.myUid(),
+            destroyedInUsageEvents = destroyedInEvents,
+        )
+    }
+
+    private fun runPidof(targetPackage: String): String? {
+        if (!OverlayMonitorPolicy.isValidPackageName(targetPackage)) return null
+        var process: Process? = null
+        return try {
+            process = Runtime.getRuntime().exec(arrayOf("pidof", targetPackage))
+            val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                process.waitFor(200L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } else {
+                process.waitFor()
+            }
+            output.ifEmpty { null }
+        } catch (e: Exception) {
+            DebugLog.d("OverlayService", "pidof failed for $targetPackage: ${e.message}")
+            null
+        } finally {
+            process?.destroy()
+        }
     }
     
     /**
@@ -1530,44 +1641,6 @@ class OverlayService : Service() {
             DebugLog.d("OverlayService", "Could not read managed apps: ${e.message}")
             emptySet()
         }
-    }
-
-    /**
-     * Get the package name of the app currently in the foreground
-     * Uses UsageStatsManager which requires PACKAGE_USAGE_STATS permission
-     * This permission is automatically granted if app is Device Owner
-     */
-    private fun getForegroundPackage(): String? {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
-                if (usageStatsManager != null) {
-                    val currentTime = System.currentTimeMillis()
-                    // Query events from last 5 seconds
-                    val stats = usageStatsManager.queryUsageStats(
-                        UsageStatsManager.INTERVAL_BEST,
-                        currentTime - 5000,
-                        currentTime
-                    )
-                    
-                    if (stats != null && stats.isNotEmpty()) {
-                        // Find the most recently used app
-                        val mostRecent = stats.maxByOrNull { it.lastTimeUsed }
-                        return mostRecent?.packageName
-                    }
-                }
-            } else {
-                // Fallback for older Android versions (< 5.1)
-                @Suppress("DEPRECATION")
-                val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
-                @Suppress("DEPRECATION")
-                val runningTasks = am.getRunningTasks(1)
-                return runningTasks.firstOrNull()?.topActivity?.packageName
-            }
-        } catch (e: Exception) {
-            DebugLog.d("OverlayService", "Error getting foreground package: ${e.message}")
-        }
-        return null
     }
 
     /**

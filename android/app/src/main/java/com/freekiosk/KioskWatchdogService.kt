@@ -1,8 +1,6 @@
 package com.freekiosk
 
 import android.app.ActivityManager
-import android.app.usage.UsageEvents
-import android.app.usage.UsageStatsManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -46,7 +44,6 @@ class KioskWatchdogService : Service() {
         private const val CHECK_INTERVAL_MS = 10_000L  // check every 10 s
         private const val RELAUNCH_COOLDOWN_MS = 15_000L // min 15 s between relaunches
         private const val RESTORE_DELAY_MS = 3_000L // #376: after a sticky restart
-        private const val FOREGROUND_LOOKBACK_MS = 24 * 60 * 60 * 1000L // #282
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui" // #268
 
         /** Matches the JS heartbeat interval in CloudSyncService. */
@@ -175,6 +172,7 @@ class KioskWatchdogService : Service() {
     private var lastRelaunchTime = 0L
     private var lastCloudHeartbeatMs = 0L
     private var screenOnReceiver: BroadcastReceiver? = null
+    private val foregroundTracker = ForegroundAppTracker()
 
     private val checkRunnable = object : Runnable {
         override fun run() {
@@ -348,9 +346,10 @@ class KioskWatchdogService : Service() {
         // In external app mode, the external app is expected to be in the foreground.
         // Don't relaunch MainActivity just because it's not the topActivity. (#106)
         if (getDisplayMode() == "external_app") {
-            val foreground = getForegroundPackage()
-            // Unknown (usage access not granted) means we cannot tell an external app from
-            // the launcher, and relaunching on a guess would hijack the app the user is on.
+            val foreground = foregroundTracker.getForegroundPackage(this)
+            // Unknown (usage access not granted or brief Activity transition) means we
+            // cannot tell an external app from the launcher, and relaunching on a guess
+            // would hijack the app the user is on.
             if (foreground == null) return
             if (foreground in getAllowedForegroundPackages()) return
         } else {
@@ -359,7 +358,7 @@ class KioskWatchdogService : Service() {
             // external-app guard on purpose: unknown foreground still relaunches (#96 relies
             // on that), FreeKiosk's own package does not count (another of our screens being
             // up is not a managed app), and a stale external-app package does not either.
-            val foreground = getForegroundPackageFromEvents()
+            val foreground = foregroundTracker.getForegroundPackage(this)
             if (foreground != null && foreground != packageName &&
                 foreground in getManagedAppPackages()) return
         }
@@ -463,69 +462,6 @@ class KioskWatchdogService : Service() {
     }
 
     /**
-     * #197 follow-up: which app is actually in front, via UsageStatsManager.
-     *
-     * The previous check walked ActivityManager.getAppTasks(), which only ever returns
-     * OUR OWN tasks: an external app launched with FLAG_ACTIVITY_NEW_TASK lives in a task
-     * owned by another uid and never appeared there. It always answered "no", which was
-     * harmless only because isMainActivityRunning() returned true first and the caller
-     * never got this far. Now that it reports real foreground state, this had to become
-     * real too, or the watchdog would relaunch FreeKiosk over the external app every cycle.
-     *
-     * Same API AppLauncherModule already uses to confirm a launch. Returns null when usage
-     * access is not granted, and callers must treat null as "unknown, do not relaunch".
-     */
-    private fun getForegroundPackage(): String? {
-        return try {
-            val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
-                ?: return null
-            val now = System.currentTimeMillis()
-            val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_BEST, now - 5_000, now)
-            if (stats.isNullOrEmpty()) return null
-            stats.maxByOrNull { it.lastTimeUsed }?.packageName
-        } catch (e: Exception) {
-            DebugLog.d(TAG, "Cannot read foreground package: ${e.message}")
-            null
-        }
-    }
-
-    private var lastEventQueryMs = 0L
-    private var lastResumedPackage: String? = null
-
-    /**
-     * #282: the package of the last activity that was resumed, from usage events.
-     *
-     * getForegroundPackage() looks at the last 5 seconds only, so it reports nothing as soon
-     * as an app has been in front for longer than that without a new event. Here the last
-     * RESUMED package is kept between checks and only replaced by a newer one. Returns null
-     * when usage access is not granted or nothing was seen yet, which callers treat as
-     * "unknown".
-     */
-    @Suppress("DEPRECATION")
-    private fun getForegroundPackageFromEvents(): String? {
-        return try {
-            val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
-                ?: return lastResumedPackage
-            val now = System.currentTimeMillis()
-            val from = if (lastEventQueryMs == 0L) now - FOREGROUND_LOOKBACK_MS
-                       else maxOf(lastEventQueryMs - 1_000, now - FOREGROUND_LOOKBACK_MS)
-            val events = usm.queryEvents(from, now) ?: return lastResumedPackage
-            val event = UsageEvents.Event()
-            while (events.hasNextEvent()) {
-                events.getNextEvent(event)
-                if (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
-                    lastResumedPackage = event.packageName
-                }
-            }
-            lastEventQueryMs = now
-            lastResumedPackage
-        } catch (e: Exception) {
-            DebugLog.d(TAG, "Cannot read usage events: ${e.message}")
-            null
-        }
-    }
-
-    /**
      * #197 follow-up: packages the kiosk is allowed to be showing instead of MainActivity.
      * Reads the managed-apps list so multi-app mode is covered, where
      * @kiosk_external_app_package is empty and the single-app guard does not apply.
@@ -608,12 +544,12 @@ class KioskWatchdogService : Service() {
      */
     private fun isUsbDebugPromptInFront(): Boolean {
         if (!isUsbDebugDialogAllowed()) return false
-        return getForegroundPackageFromEvents() == SYSTEM_UI_PACKAGE
+        return foregroundTracker.getForegroundPackage(this) == SYSTEM_UI_PACKAGE
     }
 
     private fun isNfcRelayInFront(): Boolean {
         if (!isNfcTagsAllowed()) return false
-        return getForegroundPackageFromEvents() == NfcLockTask.PACKAGE
+        return foregroundTracker.getForegroundPackage(this) == NfcLockTask.PACKAGE
     }
 
     private fun isNfcTagsAllowed(): Boolean {

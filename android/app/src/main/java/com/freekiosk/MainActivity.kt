@@ -1020,6 +1020,13 @@ class MainActivity : ReactActivity() {
       }
     }
 
+    // In multi-app mode, returning to MainActivity means the user is back on the app grid:
+    // disarm OverlayService's locked-app relaunch monitor (after a short launch grace window
+    // so a transient cold-boot resume does not drop the overlay while an app is starting).
+    if (isExternalAppMode && isMultiAppMode && !isVoluntaryReturn) {
+      OverlayService.onReturnedToMultiAppGrid()
+    }
+
     // Notifier React Native qu'on est revenu sur FreeKiosk (depuis une app externe)
     // NE PAS envoyer si c'est un retour volontaire (l'overlay l'a déjà envoyé),
     // ni si le fast-path ci-dessus a relancé l'app externe directement (#203)
