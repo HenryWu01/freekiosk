@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+***
+
+## [2.2.1-beta.3] - 2026-12-24
+
 ### Added
 
 - 🎨 **`multi_app_appearance` over ADB.** The multi-app home screen appearance (`@kiosk_multi_app_appearance`: `backgroundColor`, `title`, `logoUri`, `showTitle`, `showLogo`) can now be configured via `--es multi_app_appearance '{...}'`, inside `--es config` (as a nested JSON object or JSON string), and in provisioning QR codes. Values are validated and normalized with the same rules as Settings (`#RRGGBB` hex colors, `file://` logo URIs, 100-char title limit, boolean visibility flags), with invalid JSON rejected cleanly.
