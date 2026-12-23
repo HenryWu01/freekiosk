@@ -120,8 +120,9 @@ class MainActivity : ReactActivity() {
      * drift apart (#193 already had to warn about keeping them in sync).
      *
      * Keys needing more than a passthrough stay out of this map and keep their own block
-     * below: pin, url, lock_package, config, managed_apps, dashboard_tiles, mqtt_password,
-     * auto_start/auto_launch, test_mode, back_button_mode, pin_mode, external_app_mode.
+     * below: pin, url, lock_package, config, managed_apps, multi_app_appearance,
+     * dashboard_tiles, mqtt_password, auto_start/auto_launch, test_mode, back_button_mode,
+     * pin_mode, external_app_mode.
      */
     val ADB_SIMPLE_KEYS = mapOf(
       "display_mode" to "@kiosk_display_mode",
@@ -214,9 +215,9 @@ class MainActivity : ReactActivity() {
 
     /** Keys handled by their own block, so they are recognized without being in the map. */
     val ADB_SPECIAL_KEYS = setOf(
-      "pin", "url", "lock_package", "config", "managed_apps", "dashboard_tiles",
-      "mqtt_password", "auto_start", "auto_launch", "test_mode", "back_button_mode",
-      "pin_mode", "external_app_mode", "status_bar",
+      "pin", "url", "lock_package", "config", "managed_apps", MultiAppAppearanceConfig.ADB_KEY,
+      "dashboard_tiles", "mqtt_password", "auto_start", "auto_launch", "test_mode",
+      "back_button_mode", "pin_mode", "external_app_mode", "status_bar",
       // Cloud enrollment over ADB. The dashboard's "Headless install (ADB)" snippet
       // has advertised --es cloud_token since the cloud shipped, but nothing read it.
       "cloud_token", "cloud_url",
@@ -2243,6 +2244,22 @@ class MainActivity : ReactActivity() {
         showAdbToast("❌ ADB Config: Invalid managed_apps JSON")
       }
     }
+
+    // Multi-app home screen appearance: JSON object
+    // Format: '{"backgroundColor":"#ffffff","title":"FreeKiosk","logoUri":"","showTitle":true,"showLogo":true}'
+    if (intent.hasExtra(MultiAppAppearanceConfig.ADB_KEY)) {
+      val rawAppearance = intent.getStringExtra(MultiAppAppearanceConfig.ADB_KEY)
+      val normalized = rawAppearance?.let { MultiAppAppearanceConfig.normalizeJson(it) }
+      if (normalized != null) {
+        editor.putString(MultiAppAppearanceConfig.STORAGE_KEY, normalized)
+        android.util.Log.i("FreeKiosk-ADB", "Multi-app appearance configured: $normalized")
+      } else {
+        if (rawAppearance == null) {
+          android.util.Log.e("FreeKiosk-ADB", "Invalid multi_app_appearance: expected a JSON string (--es)")
+        }
+        showAdbToast("❌ ADB Config: Invalid multi_app_appearance JSON")
+      }
+    }
     
     // Dashboard mode. The tile grid only exists inside the WebView display mode
     // (KioskScreen renders DashboardGrid under displayMode === 'webview'), so enabling it
@@ -2565,6 +2582,19 @@ class MainActivity : ReactActivity() {
         }
       } catch (e: Exception) {
         android.util.Log.e("FreeKiosk-ADB", "Invalid managed_apps in JSON config: ${e.message}")
+      }
+    }
+
+    // Multi-app home screen appearance: accepts a nested JSON object or a JSON-encoded string
+    if (config.has(MultiAppAppearanceConfig.ADB_KEY)) {
+      val normalized = MultiAppAppearanceConfig.normalizeFromJsonValue(
+        config.opt(MultiAppAppearanceConfig.ADB_KEY)
+      )
+      if (normalized != null) {
+        editor.putString(MultiAppAppearanceConfig.STORAGE_KEY, normalized)
+        android.util.Log.i("FreeKiosk-ADB", "JSON config: multi_app_appearance configured")
+      } else {
+        android.util.Log.e("FreeKiosk-ADB", "Invalid multi_app_appearance in JSON config")
       }
     }
 

@@ -164,6 +164,7 @@ adb shell am start -n com.freekiosk/.MainActivity [OPTIONS]
 |-----------|------|-------------|
 | `--es external_app_mode "multi"` | String | App mode: `single` (default, classic) or `multi` (home screen grid) |
 | `--es managed_apps '[...]'` | String (JSON) | JSON array of managed apps (see format below) |
+| `--es multi_app_appearance '{...}'` | String (JSON) | JSON object for multi-app home screen appearance (see format below) |
 
 **Managed Apps JSON Format:**
 
@@ -179,6 +180,24 @@ Each app in the array supports these fields:
 | `allowAccessibility` | Boolean | `false` | Whitelist app's accessibility services |
 
 > **Note**: Uninstalled packages in the list are silently skipped with a warning in logcat.
+
+**Multi-App Appearance JSON Format:**
+
+Maps to `@kiosk_multi_app_appearance`. Omitted or invalid fields fall back to their defaults; passing `{}` resets appearance to defaults.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `backgroundColor` | String | `"#2b7fff"` | 6-digit hex color (`#RRGGBB`, e.g. `"#ffffff"`). Text and icon contrast switches automatically between black and white |
+| `title` | String | `"FreeKiosk"` | Header title shown at the top of the home screen (max 100 characters; empty string hides the title) |
+| `logoUri` | String | `""` | Local `file://` URI of a custom header logo (other schemes are ignored) |
+| `showTitle` | Boolean | `true` | Show or hide the header title |
+| `showLogo` | Boolean | `true` | Show or hide the header logo |
+
+```bash
+adb shell "am start -n com.freekiosk/.MainActivity --es pin 1234 --es external_app_mode multi --es multi_app_appearance '{\"backgroundColor\":\"#ffffff\",\"title\":\"My Kiosk\",\"showLogo\":true}'"
+```
+
+Also works inside `--es config` as a nested JSON object or JSON-encoded string.
 
 ### WebView Parameters
 
@@ -475,7 +494,7 @@ tablet is configured as soon as it reaches the kiosk, with no ADB and no typing:
 
 - The rules are those of the ADB command: `pin` is required, and the MQTT password goes to the
   keychain. Keys that are not ADB keys are left out. Values may be strings, booleans or numbers; keys that take JSON
-  (`config`, `managed_apps`, `dashboard_tiles`) take it as a string.
+  (`config`, `managed_apps`, `multi_app_appearance`, `dashboard_tiles`) take it as a string.
 - The settings are stored during provisioning and applied once, on the first launch.
 - **Without `pin`, nothing is applied:** the settings are dropped, and the tablet starts on the welcome screen.
 - `enroll_token`, `cloud_url` and `org_id` in the same bundle still enroll the tablet in FreeKiosk
@@ -755,6 +774,13 @@ When using `--es config '{...}'`, the following keys are supported:
     {"packageName": "com.app1", "showOnHomeScreen": true},
     {"packageName": "com.app2", "launchOnBoot": true, "keepAlive": true}
   ],
+  "multi_app_appearance": {
+    "backgroundColor": "#ffffff",
+    "title": "FreeKiosk",
+    "logoUri": "",
+    "showTitle": true,
+    "showLogo": true
+  },
   "kiosk_enabled": "true",
   "auto_launch": "true",
   "auto_relaunch": "true",
