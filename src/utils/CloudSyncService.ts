@@ -133,6 +133,7 @@ async function simpleHash(str: string): Promise<string> {
 class CloudSyncServiceClass {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private provisioningRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private wsWakeSubscription: { remove(): void } | null = null;
   private provisioningAttempts = 0;
   private provisioningStatus: ProvisioningStatus = { state: 'none' };
   private lastHeartbeatAtMs = 0;
@@ -170,11 +171,48 @@ class CloudSyncServiceClass {
     // result the network refused) before the first heartbeat. Fire-and-forget: it
     // must never delay the device coming back online.
     CloudCommandService.settleOutstanding(creds).catch(() => {/* handles its own errors */});
+    this._startNativeWebSocket(creds);
     await this.sendHeartbeat(creds);
     this.heartbeatTimer = setInterval(
       () => getCloudCredentials().then(c => c && this.sendHeartbeat(c)),
       HEARTBEAT_INTERVAL_MS,
     );
+  }
+
+  /**
+   * Starts (or keeps alive) the native OkHttp WebSocket wake channel if supported by
+   * the server. Safe to call repeatedly from foreground or background headless tasks.
+   */
+  async ensureWebSocket(creds?: CloudCredentials): Promise<void> {
+    const c = creds ?? await getCloudCredentials();
+    if (!c) return;
+    this._startNativeWebSocket(c);
+  }
+
+  private _startNativeWebSocket(creds: CloudCredentials): void {
+    const wsMod = (NativeModules as any).CloudWebSocketModule;
+    if (!wsMod?.start) return;
+    if (!this.wsWakeSubscription) {
+      this.wsWakeSubscription = DeviceEventEmitter.addListener(
+        'freekioskCloudWsWake',
+        (event?: { action?: string; reason?: string }) => {
+          const action = event?.action || 'sync_now';
+          getCloudCredentials().then(c => {
+            if (!c) return;
+            if (action === 'poll_commands' || action === 'poll_updates') {
+              CloudCommandService.poll(c).catch(() => {/* poll() handles its own errors */});
+            } else {
+              this.sendHeartbeat(c, { force: true }).catch(() => {/* handles its own errors */});
+            }
+          }).catch(() => {});
+        },
+      );
+    }
+    try {
+      wsMod.start(creds.cloudUrl, creds.deviceId, creds.apiKey);
+    } catch {
+      // Best-effort: HTTP polling remains active if native WS is unavailable
+    }
   }
 
   /** A screen starts relying on the heartbeat loop (pair with release()). */
@@ -192,6 +230,15 @@ class CloudSyncServiceClass {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.wsWakeSubscription) {
+      this.wsWakeSubscription.remove();
+      this.wsWakeSubscription = null;
+    }
+    try {
+      (NativeModules as any).CloudWebSocketModule?.stop?.();
+    } catch {
+      // ignore
     }
     KioskModule.releaseCloudWakeLock().catch(() => {/* best-effort */});
     this.isRunning = false;

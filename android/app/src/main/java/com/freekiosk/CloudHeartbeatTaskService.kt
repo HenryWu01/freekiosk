@@ -25,9 +25,13 @@ import com.facebook.react.jstasks.HeadlessJsTaskConfig
 class CloudHeartbeatTaskService : HeadlessJsTaskService() {
 
     override fun getTaskConfig(intent: Intent?): HeadlessJsTaskConfig {
+        val data = Arguments.createMap().apply {
+            intent?.getStringExtra(EXTRA_ACTION)?.let { putString("action", it) }
+            putBoolean("force", intent?.getBooleanExtra(EXTRA_FORCE, false) ?: false)
+        }
         return HeadlessJsTaskConfig(
             TASK_NAME,
-            Arguments.createMap(),
+            data,
             TASK_TIMEOUT_MS,
             // Allowed in the foreground only so it cannot crash the process: the task
             // itself returns at once when the app is active (index.js), since the JS
@@ -44,6 +48,8 @@ class CloudHeartbeatTaskService : HeadlessJsTaskService() {
     companion object {
         /** Must match the name registered with AppRegistry.registerHeadlessTask in index.js. */
         const val TASK_NAME = "CloudHeartbeat"
+        const val EXTRA_ACTION = "cloud_ws_action"
+        const val EXTRA_FORCE = "cloud_force"
 
         /**
          * One heartbeat plus a command poll, including an APK download in the worst case.

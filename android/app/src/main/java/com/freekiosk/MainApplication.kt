@@ -45,6 +45,7 @@ class MainApplication : Application(), ReactApplication {
           add(MediaCachePackage())
           add(WifiControlPackage())
           add(NetworkWatchPackage())
+          add(CloudWebSocketPackage())
           add(BluetoothControlPackage())
           add(AudioControlPackage())
           add(FlashlightPackage())
